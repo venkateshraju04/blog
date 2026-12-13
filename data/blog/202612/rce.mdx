@@ -1,0 +1,236 @@
+---
+title: 'Understanding RCE: When User Input Runs on Your Server'
+date: '2026-12-13'
+tags: ['security', 'web', 'rce', 'backend', 'vulnerabilities']
+draft: false
+summary: 'A beginner-friendly guide to Remote Code Execution (RCE), how attackers run arbitrary commands or code on servers, and how developers can prevent it.'
+authors:
+  - default
+---
+
+## Introduction
+
+Some web vulnerabilities trick your browser. Others manipulate what you see on a page.
+
+**Remote Code Execution (RCE)** goes much further.
+
+What if an attacker could send a normal-looking request to your website and **run their own commands directly on your server?**
+
+That's what makes RCE one of the most critical vulnerabilities in web security.
+
+---
+
+## What is RCE?
+
+**Remote Code Execution (RCE)** happens when an application takes user-controlled input and executes it without properly sanitizing or validating it.
+
+Instead of treating your input as plain data, the server treats it as **instructions to run**.
+
+Depending on how the app is built, an attacker might be able to:
+
+- Run operating system shell commands
+- Execute functions in the backend programming language
+- Read source code, database credentials, and private files
+- Take over the entire server
+
+---
+
+## Two Main Ways RCE Happens
+
+As covered in _Real-World Bug Hunting_, RCE typically shows up in two core forms:
+
+1. **Executing shell commands** on the underlying operating system
+2. **Executing functions** inside the application's programming language
+
+Let's look at both with simple examples.
+
+---
+
+## 1. Command Injection (Executing Shell Commands)
+
+Imagine a website with a network diagnostic tool that lets users check if a domain is reachable.
+
+Behind the scenes, the backend runs `ping` using PHP:
+
+```php
+$domain = $_GET['domain'];
+echo shell_exec("ping -c 1 $domain");
+```
+
+If a normal user visits:
+
+```text
+https://example.com/status?domain=google.com
+```
+
+The server executes `ping -c 1 google.com` and returns the result.
+
+Here's the problem: **`$domain` is passed straight into the shell without sanitization.**
+
+In shells like Bash, a semicolon (`;`) lets you chain another command right after the first one.
+
+So an attacker sends:
+
+```text
+https://example.com/status?domain=google.com;id
+```
+
+Now the server executes **both** `ping -c 1 google.com` and `id`:
+
+```text
+uid=1000(webuser) gid=1000(webuser) groups=1000(webuser)
+```
+
+From there, the attacker could inspect files (`;cat config.php`), write files, or access connected databases.
+
+---
+
+## 2. Dynamic Function Execution
+
+RCE doesn't always require a shell. Sometimes the vulnerability lives right inside the language runtime.
+
+Suppose a site routes actions based on URL parameters:
+
+```php
+$action = $_GET['action'];
+$id = $_GET['id'];
+call_user_func($action, $id);
+```
+
+For normal traffic (`?id=1&action=view`), it calls `view(1)`.
+
+But if `action` isn't restricted, an attacker can call built-in language functions instead:
+
+```text
+https://example.com/?id=/etc/passwd&action=file_get_contents
+```
+
+Now the server runs `file_get_contents('/etc/passwd')` and returns sensitive system files—or even worse, the attacker passes `system` or `shell_exec` as the `action` to gain full shell access.
+
+---
+
+## Other Common RCE Entry Points
+
+In real-world applications, RCE is often hidden behind everyday features:
+
+### Unrestricted File Uploads
+
+If an app lets users upload files without validating what they actually are, an attacker might upload a script like `shell.php`:
+
+```php
+<?php
+  system($_GET['cmd']);
+?>
+```
+
+Visiting `/uploads/shell.php?cmd=ls` tells the server to execute the file as code.
+
+---
+
+### Vulnerable Third-Party Libraries
+
+Even if your own code is clean, a library you rely on might not be.
+
+A classic example happened with **ImageMagick** (a widely used image-processing library). Its `delegate` feature passed user-supplied URLs straight to system commands without proper escaping.
+
+Even when a site checked for `.jpg` file extensions, ImageMagick determined file types by reading the **file contents**—so renaming a malicious `.mvg` or `.svg` payload to `.jpg` bypassed the check and executed shell commands on the server.
+
+---
+
+### Leaked Secrets & Deserialization
+
+Sometimes RCE starts with reconnaissance.
+
+In one real-world bug report, a Rails `secret_key_base` was accidentally committed to a public GitHub repository. Because Rails uses that secret to sign serialized session cookies, an attacker could forge valid malicious cookies—and when the server deserialized them, it executed arbitrary code.
+
+---
+
+### Path Traversal Meets Misconfiguration
+
+Even when direct code execution is blocked, file-write bugs can still become RCE.
+
+In another real-world case, an attacker found an API endpoint that let them write files anywhere on the server using `../` path traversal. Since the application was running as `root`, writing an SSH public key into `/root/.ssh/authorized_keys` gave the attacker direct `root` SSH access to the machine.
+
+---
+
+## Why RCE Is So Dangerous
+
+When an attacker achieves RCE, the damage depends on **what permissions the application user has**:
+
+- If the app runs as a limited user, the attacker can still read app code, steal API keys, and dump databases
+- If the app runs as `root`—or if there is a **Local Privilege Escalation (LPE)** path via outdated kernels, root services, or misconfigured SUID binaries—the attacker owns the entire machine
+
+That's why RCE sits at the top of almost every bug bounty severity chart.
+
+---
+
+## How to Prevent RCE
+
+### 1. Never Pass Raw User Input to Shell Commands
+
+Avoid calling `shell_exec`, `system`, `exec`, or child-process shells with user input whenever possible.
+
+- Use native language libraries instead of shelling out (e.g., an HTTP or DNS library instead of `curl` or `ping`)
+- If you must run a command, use parameterized APIs that pass arguments safely without invoking a shell
+
+> Keep in mind: functions like PHP's `escapeshellcmd()` escape command separators like `;`, **but they don't stop attackers from injecting command-line flags** (like `-O` to overwrite a file). Always validate against strict allowlists.
+
+---
+
+### 2. Avoid Dynamic Code & Function Execution
+
+Never pass user-controlled strings to dynamic evaluators or function callers like `eval()`, `call_user_func()`, or inline template rendering.
+
+Instead, map allowed actions explicitly:
+
+- `view` → `viewPost()`
+- `edit` → `editPost()`
+- Anything else → reject the request
+
+---
+
+### 3. Secure File Uploads & Dependencies
+
+- Never trust file extensions alone—inspect file headers/content and re-encode uploaded media safely
+- Store uploaded files outside executable web roots (or on isolated object storage like S3)
+- Keep third-party libraries like ImageMagick and frameworks patched
+
+---
+
+### 4. Apply Least Privilege & Protect Secrets
+
+- Never run web applications as `root`
+- Never deserialize untrusted data from cookies or requests
+- Keep signing secrets and API keys out of version control and in environment variables
+
+---
+
+## Real-World Lessons
+
+Across real bug bounty reports, RCE rarely happens because a developer intended to run user code.
+
+It happens when:
+
+- Input sneaks into a shell command or template
+- A library trusts file contents more than file extensions
+- A secret key leaks in a public commit
+- A service runs with far more permissions than it needs
+
+Lesson: **Any place user input touches system commands, file paths, templates, or serialization is a high-stakes boundary.**
+
+---
+
+## Final Thoughts
+
+RCE is the ultimate reminder of one rule in application security: **never trust user input.**
+
+Unlike client-side bugs that affect a single browser session, RCE puts your entire backend infrastructure at risk.
+
+If you're building backend systems:
+
+- Eliminate shell calls with user input
+- Use strict allowlists, not naive blacklists
+- Isolate file uploads and keep dependencies updated
+- Run services with the minimum permissions required
+
+Because once an attacker can run code on your server, it's no longer your server.
